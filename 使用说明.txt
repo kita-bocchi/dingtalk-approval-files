@@ -2,8 +2,10 @@
 
 一、第一次使用前的准备
 
-1. 电脑上要装 Python 3（https://www.python.org/downloads/），
-   安装时务必勾选 “Add Python to PATH”。
+1. 先双击「一键安装环境.bat」，它会自动检查 Python、并用国内镜像装好依赖。
+   如果电脑上没有 Python，它会尝试自动安装；装不了会提示你去官网下载
+   （https://www.python.org/downloads/，安装时务必勾选 “Add Python to PATH”）。
+   看到“安装完成”就可以了，没装好之前不要往下走。
 
 2. 把 config.example.ini 复制一份，改名为 config.ini。
 
