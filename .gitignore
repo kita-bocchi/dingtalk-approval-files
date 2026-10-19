@@ -1,0 +1,14 @@
+# 含密钥，绝对不要提交
+config.ini
+dd_token_cache.json
+dd_cache.json
+
+# 下载的审批材料
+审批附件/
+
+# Python 临时文件
+__pycache__/
+*.pyc
+
+# 日志
+*.log
