@@ -1,14 +1,14 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-title é’‰é’‰å®¡æ‰¹é™„ä»¶ä¸‹è½½ - ä¸€é”®å®‰è£…ç¯å¢ƒ
+title ¶¤¶¤ÉóÅú¸½¼şÏÂÔØ - Ò»¼ü°²×°»·¾³
 setlocal enabledelayedexpansion
 
 set "PIP_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple"
 set "PIP_MIRROR2=https://mirrors.aliyun.com/pypi/simple/"
+set "WHEELS=%~dp0wheels"
 
 echo ==========================================
-echo    é’‰é’‰å®¡æ‰¹é™„ä»¶ä¸‹è½½ - ä¸€é”®å®‰è£…ç¯å¢ƒ
+echo    ¶¤¶¤ÉóÅú¸½¼şÏÂÔØ - Ò»¼ü°²×°»·¾³
 echo ==========================================
 echo.
 
@@ -18,65 +18,62 @@ python -V >nul 2>nul
 if errorlevel 1 goto :no_python
 
 for /f "delims=" %%v in ('python -V 2^>^&1') do set "PYVER=%%v"
-echo [1/3] å·²æ‰¾åˆ° !PYVER!
-for /f "delims=" %%p in ('python -c "import sys;print(sys.executable)" 2^>^&1') do echo       ä½ç½®ï¼š%%p
+echo [1/3] ÒÑÕÒµ½ !PYVER!
+for /f "delims=" %%p in ('python -c "import sys;print(sys.executable)" 2^>^&1') do echo       Î»ÖÃ£º%%p
 echo.
-goto :install_pkg
+goto :check_pip
 
 :no_python
-echo [1/3] æ²¡æœ‰æ‰¾åˆ°å¯ç”¨çš„ Pythonã€‚
+echo [1/3] Ã»ÓĞÕÒµ½¿ÉÓÃµÄ Python¡£
 echo.
-where winget >nul 2>nul
-if errorlevel 1 goto :manual_install
-
-echo   æ£€æµ‹åˆ°ç³»ç»Ÿè‡ªå¸¦ wingetï¼Œå¯ä»¥è‡ªåŠ¨å®‰è£… Python 3.12ã€‚
-choice /c YN /n /m "  ç°åœ¨è‡ªåŠ¨å®‰è£…å—ï¼Ÿ(Y=è‡ªåŠ¨ / N=æ‰‹åŠ¨)"
-if errorlevel 2 goto :manual_install
-
+echo   ¿ÉÄÜÃ»×°£¬»òÕß×°µÄÊ±ºòÃ»¹´Ñ¡ "Add Python to PATH"¡£
 echo.
-echo   æ­£åœ¨å®‰è£… Python 3.12ï¼Œå‡ åˆ†é’Ÿå·¦å³ï¼Œè¯·ä¸è¦å…³çª—å£ ...
-winget install --id Python.Python.3.12 -e --scope user --accept-source-agreements --accept-package-agreements
-echo.
-echo   å®‰è£…ç»“æŸã€‚è¯·å…³é—­è¿™ä¸ªçª—å£åé‡æ–°åŒå‡»æœ¬æ–‡ä»¶ï¼Œç»§ç»­è£…ä¾èµ–ã€‚
-echo.
-pause
-exit /b 0
-
-:manual_install
-echo   è¯·æ‰‹åŠ¨å®‰è£… Python 3ï¼šhttps://www.python.org/downloads/
-echo   å®‰è£…æ—¶åŠ¡å¿…å‹¾é€‰ "Add Python to PATH"ï¼Œè£…å®Œé‡æ–°åŒå‡»æœ¬æ–‡ä»¶ã€‚
+echo   Windows 7 Çë×° Python 3.8.10£¨3.9 ÒÔºó²»Ö§³Ö Win7£©£º
+echo   https://www.python.org/downloads/release/python-3810/
+echo   °²×°Ê±Îñ±Ø¹´Ñ¡ "Add Python to PATH"£¬×°ÍêÖØĞÂË«»÷±¾ÎÄ¼ş¡£
 echo.
 pause
 exit /b 1
 
-:install_pkg
-echo [2/3] æ£€æŸ¥ pip ...
+:check_pip
+echo [2/3] ¼ì²é pip ...
 python -m pip --version >nul 2>nul
 if errorlevel 1 (
-    echo       pip ä¸å¯ç”¨ï¼Œå°è¯•ä¿®å¤ ...
-    python -m ensurepip --upgrade
+    echo       pip ²»¿ÉÓÃ£¬³¢ÊÔĞŞ¸´ ...
+    python -m ensurepip
 )
 
 echo.
-echo [3/3] å®‰è£… requestsï¼ˆæ¸…åé•œåƒï¼‰...
+echo [3/3] °²×° requests ...
+if exist "%WHEELS%\requests-2.31.0-py3-none-any.whl" (
+    echo       ·¢ÏÖ×Ô´øµÄÀëÏß°²×°°ü£¬ÏÈÀëÏß°²×°£¨²»ĞèÒªÁªÍø£©...
+    python -m pip install --no-index --find-links "%WHEELS%" requests
+    if not errorlevel 1 goto :verify
+    echo       ÀëÏß°²×°Ã»³É¹¦£¬¸ÄÊÔÔÚÏß¾µÏñ ...
+)
+
 python -m pip install requests -i %PIP_MIRROR% --trusted-host pypi.tuna.tsinghua.edu.cn
 if errorlevel 1 (
     echo.
-    echo       æ¸…åé•œåƒæ²¡æˆåŠŸï¼Œæ¢é˜¿é‡Œäº‘é•œåƒé‡è¯• ...
+    echo       Çå»ª¾µÏñÃ»³É¹¦£¬»»°¢ÀïÔÆ¾µÏñÖØÊÔ ...
     python -m pip install requests -i %PIP_MIRROR2% --trusted-host mirrors.aliyun.com
 )
 if errorlevel 1 (
     echo.
-    echo       è¿˜æ˜¯å¤±è´¥ï¼Œæ”¹ä¸ºè£…åˆ°å½“å‰ç”¨æˆ·ç›®å½•å†è¯•ä¸€æ¬¡ ...
+    echo       »¹ÊÇÊ§°Ü£¬¸ÄÎª×°µ½µ±Ç°ÓÃ»§Ä¿Â¼ÔÙÊÔÒ»´Î ...
     python -m pip install --user requests -i %PIP_MIRROR%
 )
 
+:verify
 echo.
-echo æ­£åœ¨éªŒè¯å®‰è£…ç»“æœ ...
-python -c "import requests;print('      requests ç‰ˆæœ¬:', requests.__version__)"
+echo ÕıÔÚÑéÖ¤°²×°½á¹û ...
+python -c "import requests;print('requests version:', requests.__version__)"
 if errorlevel 1 (
     echo.
-    echo   å®‰è£…æ²¡æœ‰æˆåŠŸã€‚è¯·æŠŠè¿™ä¸ªçª—å£æˆªå›¾å‘ç»™ç®¡ç†å‘˜ã€‚
+    echo   °²×°Ã»ÓĞ³É¹¦¡£
+    echo   Çë°ÑÏÂÃæÁ½ÌõÃüÁîµÄÊä³ö½ØÍ¼·¢¸ø¹ÜÀíÔ±£º
+    echo     python -V
+    echo     python -m pip -V
     echo.
     pause
     exit /b 1
@@ -84,13 +81,13 @@ if errorlevel 1 (
 
 echo.
 echo ==========================================
-echo    å®‰è£…å®Œæˆï¼Œç°åœ¨å¯ä»¥åŒå‡»ã€Œæ¯æœˆæ”¶é›†é™„ä»¶.batã€
+echo    °²×°Íê³É£¬ÏÖÔÚ¿ÉÒÔË«»÷¡¸Ã¿ÔÂÊÕ¼¯¸½¼ş.bat¡¹
 echo ==========================================
 echo.
 if not exist "config.ini" (
-    echo   æé†’ï¼šè¿˜æ²¡å»º config.iniã€‚
-    echo   è¯·æŠŠ config.example.ini å¤åˆ¶ä¸€ä»½ã€æ”¹åä¸º config.iniï¼Œ
-    echo   ç„¶åå¡«ä¸Š app_key å’Œ app_secretã€‚
+    echo   ÌáĞÑ£º»¹Ã»½¨ config.ini¡£
+    echo   Çë°Ñ config.example.ini ¸´ÖÆÒ»·İ¡¢¸ÄÃûÎª config.ini£¬
+    echo   È»ºóÌîÉÏ app_key ºÍ app_secret¡£
     echo.
 )
 pause

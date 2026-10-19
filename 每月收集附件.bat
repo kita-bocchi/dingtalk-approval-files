@@ -1,14 +1,11 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-title é’‰é’‰å®¡æ‰¹é™„ä»¶ä¸‹è½½
+title ¶¤¶¤ÉóÅú¸½¼şÏÂÔØ
 
 where python >nul 2>nul
 if errorlevel 1 (
     echo.
-    echo   æ²¡æ‰¾åˆ° Pythonï¼Œè¯·å…ˆå®‰è£… Python 3ï¼š
-    echo   https://www.python.org/downloads/
-    echo   å®‰è£…æ—¶åŠ¡å¿…å‹¾é€‰ "Add Python to PATH"
+    echo   Ã»ÕÒµ½ Python£¬ÇëÏÈË«»÷¡¸Ò»¼ü°²×°»·¾³.bat¡¹¡£
     echo.
     pause
     exit /b 1
@@ -17,16 +14,17 @@ if errorlevel 1 (
 python -c "import requests" >nul 2>nul
 if errorlevel 1 (
     echo.
-    echo   ç¬¬ä¸€æ¬¡ä½¿ç”¨ï¼Œæ­£åœ¨å®‰è£…éœ€è¦çš„ç»„ä»¶ requests ...
-    python -m pip install requests
+    echo   È±ÉÙ×é¼ş requests£¬ÇëÏÈË«»÷¡¸Ò»¼ü°²×°»·¾³.bat¡¹¡£
     echo.
+    pause
+    exit /b 1
 )
 
 if not exist "config.ini" (
     echo.
-    echo   è¿˜æ²¡æ‰¾åˆ° config.iniã€‚
-    echo   è¯·æŠŠ config.example.ini å¤åˆ¶ä¸€ä»½ã€æ”¹åä¸º config.iniï¼Œ
-    echo   ç„¶åå¡«ä¸Š app_key å’Œ app_secretã€‚
+    echo   »¹Ã»ÕÒµ½ config.ini¡£
+    echo   Çë°Ñ config.example.ini ¸´ÖÆÒ»·İ¡¢¸ÄÃûÎª config.ini£¬
+    echo   È»ºóÌîÉÏ app_key ºÍ app_secret¡£
     echo.
     pause
     exit /b 1
