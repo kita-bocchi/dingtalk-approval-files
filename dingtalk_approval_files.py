@@ -783,6 +783,8 @@ def main():
             start_ms, end_ms = month_bounds(month)
             log("")
             log("【%s】%s" % (process_name, month))
+            month_dir = out_root / safe_name(process_name) / month
+            log("  保存到：%s" % month_dir)
             try:
                 instance_ids = list(iter_instance_ids(token, target["code"], start_ms, end_ms, args.limit))
             except Exception as exc:
@@ -815,7 +817,7 @@ def main():
                 log("  [%d/%d] %s  表单附件 %d 个，评论附件 %d 个" % (
                     index, len(instance_ids), folder_name, len(form_files), len(comment_files)))
 
-                folder = out_root / month / folder_name
+                folder = month_dir / folder_name
                 if not args.dry_run:
                     folder.mkdir(parents=True, exist_ok=True)
                     write_number_file(folder, detail, month, instance_id)
@@ -867,6 +869,7 @@ def main():
     log("")
     log("完成：新下载 %d 个，已存在跳过 %d 个，失败 %d 个（其中评论附件 %d 个）。" % (
         ok_count, exist_count, fail_count, comment_count))
+    log("附件保存在：%s" % out_root)
     log("清单：%s" % report)
     if CALLS:
         log("本次接口调用：%s" % "、".join("%s %d 次" % (k, v) for k, v in CALLS.items()))
