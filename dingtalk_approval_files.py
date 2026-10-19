@@ -698,7 +698,8 @@ def main():
     parser.add_argument("--month", help="月份或范围，如 2026-10、2026-08~2026-10；不填则问答")
     parser.add_argument("--process-name", help="审批流程名称；不填则问答")
     parser.add_argument("--name-field", help="给文件夹命名的字段，如 明细.文件资料名称")
-    parser.add_argument("--status", help="只要某个状态的单子，比如 COMPLETED（默认全部）")
+    parser.add_argument("--status", default="COMPLETED",
+                        help="只要什么状态的单子，默认 COMPLETED（审批完成）；传 ALL 表示不限")
     parser.add_argument("--limit", type=int, default=0, help="每个流程最多处理多少张单子，0 表示全部")
     parser.add_argument("--out", default=None, help="保存位置，默认取 config.ini 里的 save_dir")
     parser.add_argument("--dry-run", action="store_true", help="只看清单，不下载")
@@ -754,6 +755,8 @@ def main():
     log("准备下载：")
     log("  月份：%s" % "、".join(months))
     log("  流程：%s" % "、".join(t["name"] for t in targets))
+    log("  范围：%s" % ("只下载审批通过的" if (args.status or "COMPLETED").upper() != "ALL"
+                        else "全部状态的单子"))
 
     # 命名规则：命令行 > config.ini > 每个流程单独问一次
     name_fields = {}
@@ -773,7 +776,7 @@ def main():
 
     out_root = Path(out_dir)
     rows = []
-    ok_count = fail_count = exist_count = comment_count = 0
+    ok_count = fail_count = exist_count = comment_count = skip_count = 0
 
     for target in targets:
         process_name = target["name"]
@@ -803,8 +806,14 @@ def main():
 
                 title = detail.get("title") or "未命名审批"
                 status = detail.get("status") or ""
+                result = detail.get("result") or ""
                 number = detail.get("businessId") or instance_id
-                if args.status and status != args.status:
+                wanted = (args.status or "COMPLETED").upper()
+                if wanted != "ALL" and status.upper() != wanted:
+                    skip_count += 1
+                    continue
+                if status.upper() == "COMPLETED" and result and result.lower() != "agree":
+                    skip_count += 1
                     continue
 
                 dept = pick_field(detail, DEPT_FIELD) or detail.get("originatorDeptName") or ""
@@ -867,8 +876,9 @@ def main():
         writer.writerows(rows)
 
     log("")
-    log("完成：新下载 %d 个，已存在跳过 %d 个，失败 %d 个（其中评论附件 %d 个）。" % (
-        ok_count, exist_count, fail_count, comment_count))
+    log("完成：新下载 %d 个，已存在跳过 %d 个，失败 %d 个（其中评论附件 %d 个），"
+        "另有 %d 张单子因状态不符跳过。" % (
+            ok_count, exist_count, fail_count, comment_count, skip_count))
     log("附件保存在：%s" % out_root)
     log("清单：%s" % report)
     if CALLS:
