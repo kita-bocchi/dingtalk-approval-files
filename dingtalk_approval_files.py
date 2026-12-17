@@ -20,9 +20,12 @@ import argparse
 import configparser
 import csv
 import json
+import os
 import re
 import sys
 import time
+import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -75,6 +78,8 @@ def load_config():
         "userId": pick(ding, "user_id"),
         "processName": pick(ding, "process_name"),
         "nameField": pick(ding, "name_field"),
+        "dateBy": pick(down, "date_by"),
+        "lookbackMonths": pick(down, "approve_lookback_months"),
         "out": pick(down, "save_dir"),
     }
 
@@ -490,30 +495,180 @@ def folder_name_for(name_text, number):
     return (base + suffix) if base else (number or "未命名审批")
 
 
+KIND_BY_HEAD = (
+    ("pdf", (b"%PDF-",)),
+    ("jpg", (b"\xff\xd8\xff",)),
+    ("png", (b"\x89PNG\r\n\x1a\n",)),
+    ("gif", (b"GIF87a", b"GIF89a")),
+    ("bmp", (b"BM",)),
+    ("zip", (b"PK\x03\x04", b"PK\x05\x06")),
+    ("ole", (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",)),
+    ("rar", (b"Rar!\x1a\x07",)),
+    ("7z", (b"7z\xbc\xaf\x27\x1c",)),
+)
+KIND_TO_EXT = {
+    "pdf": ".pdf", "jpg": ".jpg", "png": ".png", "gif": ".gif", "bmp": ".bmp",
+    "webp": ".webp", "zip": ".zip", "rar": ".rar", "7z": ".7z",
+}
+# 扩展名正常对应的真实格式
+EXT_KINDS = {
+    ".pdf": {"pdf"},
+    ".jpg": {"jpg"}, ".jpeg": {"jpg"}, ".jpe": {"jpg"}, ".jfif": {"jpg"},
+    ".png": {"png"}, ".gif": {"gif"}, ".bmp": {"bmp"}, ".webp": {"webp"},
+    ".zip": {"zip"}, ".docx": {"zip"}, ".xlsx": {"zip"}, ".pptx": {"zip"}, ".ofd": {"zip"},
+    ".doc": {"ole"}, ".xls": {"ole"}, ".ppt": {"ole"},
+    ".wps": {"ole", "zip"}, ".et": {"ole", "zip"}, ".dps": {"ole", "zip"},
+    ".rar": {"rar"}, ".7z": {"7z"},
+}
+ZIP_EXTS = (".zip", ".docx", ".xlsx", ".pptx", ".ofd")
+ZIP_REQUIRED = {
+    ".docx": "word/document.xml",
+    ".xlsx": "xl/workbook.xml",
+    ".pptx": "ppt/presentation.xml",
+}
+TEXT_EXTS = (".txt", ".csv", ".json", ".xml", ".md", ".log")
+
+
+def sniff_kind(path):
+    """按文件头判断真实格式，返回 pdf/jpg/png/zip/ole/... 或空字符串。"""
+    with open(path, "rb") as fh:
+        head = fh.read(64)
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp"
+    for kind, signatures in KIND_BY_HEAD:
+        if any(head.startswith(sig) for sig in signatures):
+            return kind
+    return ""
+
+
+def verify_file(path, ext=None):
+    """校验文件是否完整、真实格式是否和扩展名一致。
+
+    返回 (是否可用, 原因, 建议扩展名)：
+      - 可用且扩展名没问题：(True, "", None)
+      - 可用但扩展名和真实格式不符：(True, "", ".jpg")  例如钉钉把 JPEG 命名成 .png
+      - 空文件/残缺/网页报错等：(False, "原因", None)
+    """
+    path = Path(path)
+    ext = (ext if ext is not None else path.suffix).lower()
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False, "文件不存在", None
+    if size == 0:
+        return False, "文件为空", None
+
+    with open(path, "rb") as fh:
+        head = fh.read(4096)
+        fh.seek(max(0, size - 4096))
+        tail = fh.read()
+
+    # 任何格式都不该长成网页；.html/.htm 除外
+    sniff = head.lstrip()[:64].lower()
+    if ext not in (".html", ".htm") and (sniff.startswith(b"<!doctype html") or sniff.startswith(b"<html")
+                                         or sniff.startswith(b"<head") or sniff.startswith(b"<body")):
+        return False, "内容其实是网页/错误页，不是真正的附件", None
+    # 小文件里如果是接口报错 JSON，基本也是没下到真文件
+    if ext not in TEXT_EXTS and size < 2048 and sniff.startswith(b'{"code'):
+        return False, "内容是接口报错信息，不是真正的附件", None
+
+    kind = sniff_kind(path)
+    expected = EXT_KINDS.get(ext)
+    fix_ext = None
+
+    if kind:
+        if expected and kind not in expected:
+            fix_ext = KIND_TO_EXT.get(kind)
+            if not fix_ext:
+                return False, "文件头是 %s，和扩展名 %s 对不上" % (kind, ext or "无"), None
+        elif not expected and ext not in (".txt", ".csv", ".json", ".xml", ".md", ".log", ".html", ".htm"):
+            # 扩展名不认识（如 .jp）但内容是标准格式：纠正扩展名
+            fix_ext = KIND_TO_EXT.get(kind)
+    elif expected:
+        return False, "文件头不对，不是有效的 %s 文件" % (ext or "附件"), None
+
+    # 按真实内容做完整性校验
+    if kind == "pdf" and b"%%EOF" not in tail:
+        return False, "PDF 结尾不完整（可能下载中断）", None
+    if kind == "png" and b"IEND" not in tail:
+        return False, "PNG 结尾不完整（可能下载中断）", None
+    if kind == "zip":
+        try:
+            with zipfile.ZipFile(path) as zf:
+                infos = zf.infolist()
+                if not infos:
+                    return False, "压缩包是空的", None
+                names = {info.filename for info in infos}
+                need = ZIP_REQUIRED.get(ext)
+                if need and need not in names:
+                    return False, "压缩包里缺少 %s，文件可能已损坏" % need, None
+                if size <= 30 * 1024 * 1024:
+                    bad = zf.testzip()
+                    if bad:
+                        return False, "压缩包内文件 %s 损坏" % bad, None
+        except zipfile.BadZipFile as exc:
+            return False, "压缩包损坏：%s" % exc, None
+
+    if fix_ext and fix_ext.lower() == ext.lower():
+        fix_ext = None
+    return True, "", fix_ext
+
+
 def download_file(url, dest, retries=3):
-    """带重试下载，返回 (是否成功, 字节数, 错误信息)。"""
-    last_err = ""
+    """带重试和校验的下载：先下到 .part，校验通过才放到最终位置。
+
+    返回 (是否成功, 字节数, 错误信息, 最终路径, 备注)。
+    扩展名和真实格式不符时（例如 .png 实际是 JPEG），会自动按真实格式保存。
+    """
+    dest = Path(dest)
+    part = dest.with_name(dest.name + ".part")
+    last_err = "下载失败"
     for attempt in range(1, retries + 1):
         try:
             with requests.get(url, stream=True, timeout=120) as resp:
                 if resp.status_code != 200:
                     last_err = "HTTP %s" % resp.status_code
                 else:
+                    expected = (resp.headers.get("Content-Length") or "").strip()
+                    if expected.isdigit() and not resp.headers.get("Content-Encoding"):
+                        expected = int(expected)
+                    else:
+                        expected = None
+
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     size = 0
-                    with open(dest, "wb") as fh:
+                    with open(part, "wb") as fh:
                         for chunk in resp.iter_content(chunk_size=65536):
                             if chunk:
                                 fh.write(chunk)
                                 size += len(chunk)
+
                     if size == 0:
                         last_err = "下载内容为空"
+                    elif expected is not None and size != expected:
+                        last_err = "文件不完整（应为 %d 字节，实际 %d 字节）" % (expected, size)
                     else:
-                        return True, size, ""
+                        ok, reason, fix_ext = verify_file(part, dest.suffix)
+                        if ok:
+                            final, note = dest, ""
+                            if fix_ext:
+                                final = dest.with_suffix(fix_ext)
+                                if final.exists() and final.stat().st_size != size:
+                                    final = dest.with_name(dest.name + fix_ext)
+                                note = "扩展名%s与实际格式不符，已保存为 %s" % (
+                                    dest.suffix or "为空", final.name)
+                            os.replace(str(part), str(final))
+                            return True, size, "", final, note
+                        last_err = "文件校验不通过：%s" % reason
         except Exception as exc:
             last_err = str(exc)
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
         time.sleep(1.5 * attempt)
-    return False, 0, last_err
+    return False, 0, last_err, None, ""
 
 
 def write_number_file(folder, detail, month, instance_id=""):
@@ -522,7 +677,8 @@ def write_number_file(folder, detail, month, instance_id=""):
         "审批编号：%s" % (detail.get("businessId") or ""),
         "审批标题：%s" % (detail.get("title") or ""),
         "申请部门：%s" % (detail.get("originatorDeptName") or ""),
-        "提交时间：%s" % (detail.get("createTime") or "").replace("T", " ").replace("Z", ""),
+        "提交时间：%s" % show_time(detail.get("createTime")),
+        "通过时间：%s" % (show_time(detail.get("finishTime")) if detail.get("finishTime") else "（未通过或尚未结束）"),
         "当前状态：%s" % (detail.get("status") or ""),
         "实例ID：%s" % instance_id,
         "所属月份：%s" % month,
@@ -581,6 +737,73 @@ def month_bounds(month_str):
     return start, min(end, int(time.time() * 1000))
 
 
+def shift_month(month_str, delta):
+    """月份加减：shift_month('2026-01', -2) -> '2025-11'。"""
+    year, mon = int(month_str[:4]), int(month_str[5:7])
+    index = year * 12 + (mon - 1) + delta
+    return "%04d-%02d" % (index // 12, index % 12 + 1)
+
+
+def parse_time_ms(value):
+    """把钉钉返回的时间（毫秒数 / ISO 字符串 / 普通日期字符串）统一成毫秒。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number > 10 ** 11 else number * 1000
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{10,13}", text):
+        number = int(text)
+        return number if number > 10 ** 11 else number * 1000
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return int(time.mktime(time.strptime(text[:19], fmt)) * 1000)
+        except ValueError:
+            pass
+    return None
+
+
+def detail_submit_ms(detail):
+    return parse_time_ms(detail.get("createTime"))
+
+
+def detail_approve_ms(detail):
+    for key in ("finishTime", "approvedTime", "approveTime"):
+        ms = parse_time_ms(detail.get(key))
+        if ms:
+            return ms
+    return None
+
+
+def show_time(value):
+    ms = parse_time_ms(value)
+    if ms:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ms / 1000))
+    return str(value or "").replace("T", " ").replace("Z", "")
+
+
+def ms_to_month(ms):
+    return time.strftime("%Y-%m", time.localtime(ms / 1000))
+
+
+def normalize_date_by(text):
+    """把「按提交时间/按通过时间」的各种写法统一成 submit / approve。"""
+    text = (text or "").strip().lower()
+    if text in ("", "submit", "create", "created", "提交", "提交时间", "审批提交时间", "申请时间"):
+        return "submit"
+    if text in ("approve", "approved", "finish", "通过", "通过时间", "审批通过", "审批通过时间", "审批通过时间"):
+        return "approve"
+    return ""
+
+
 # ---------------------------------------------------------------- 问答
 
 def ask_months():
@@ -609,9 +832,31 @@ def ask_months():
         log("  没看懂这个格式，再输一次。例子：2026-10 或 2026-08~2026-10")
 
 
+def ask_date_by(default="submit"):
+    names = {"submit": "审批提交时间", "approve": "审批通过时间"}
+    default = default if default in names else "submit"
+    log("")
+    log("第 2 步：按哪个时间筛选月份？")
+    log("  1) 审批提交时间（按申请提交的月份归档）")
+    log("  2) 审批通过时间（按审批通过的月份归档，会往前多查几个月，稍慢）")
+    log("  直接回车 = %s" % names[default])
+    while True:
+        try:
+            text = input("> ").strip().lower()
+        except EOFError:
+            text = ""
+        if not text:
+            return default
+        if text in ("1", "提交", "提交时间", "审批提交时间"):
+            return "submit"
+        if text in ("2", "通过", "通过时间", "审批通过时间", "审批通过"):
+            return "approve"
+        log("  只能输入 1 或 2，再试一次。")
+
+
 def ask_processes(token, user_id, cache, default_name=""):
     log("")
-    log("第 2 步：要下载哪个审批单？")
+    log("第 3 步：要下载哪个审批单？")
     log("  输入关键字就行，比如「二次分配」「报销」")
     if default_name:
         log("  直接回车 = 上次用的「%s」" % default_name)
@@ -672,7 +917,7 @@ def ask_name_field(token, cache, process_name, sample_detail):
         return ""
 
     log("")
-    log("第 3 步：文件夹用什么名字？下面这些字段可以选：")
+    log("第 4 步：文件夹用什么名字？下面这些字段可以选：")
     for index, (path, value) in enumerate(candidates[:8], 1):
         log("    %d) %s    例：%s" % (index, path, value[:40]))
     log("  输入序号，回车 = 1")
@@ -693,11 +938,25 @@ def ask_name_field(token, cache, process_name, sample_detail):
 
 # ---------------------------------------------------------------- 主流程
 
+def parse_lookback(args, cfg):
+    """按通过时间筛选时，往前多查几个月。"""
+    raw = args.lookback_months if args.lookback_months is not None else (cfg.get("lookbackMonths") or 6)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 6
+    return max(0, min(value, 60))
+
+
 def main():
     parser = argparse.ArgumentParser(description="批量下载钉钉审批单里的附件")
     parser.add_argument("--month", help="月份或范围，如 2026-10、2026-08~2026-10；不填则问答")
     parser.add_argument("--process-name", help="审批流程名称；不填则问答")
     parser.add_argument("--name-field", help="给文件夹命名的字段，如 明细.文件资料名称")
+    parser.add_argument("--date-by", default=None,
+                        help="按哪个时间筛选月份：submit=审批提交时间（默认），approve=审批通过时间")
+    parser.add_argument("--lookback-months", type=int, default=None,
+                        help="按通过时间筛选时，提交时间往前多查几个月，默认 6")
     parser.add_argument("--status", default="COMPLETED",
                         help="只要什么状态的单子，默认 COMPLETED（审批完成）；传 ALL 表示不限")
     parser.add_argument("--limit", type=int, default=0, help="每个流程最多处理多少张单子，0 表示全部")
@@ -721,9 +980,35 @@ def main():
     user_id = resolve_user_id(cfg, cache)
 
     interactive = not (args.month and args.process_name)
-
     if interactive:
         months = ask_months() if not args.month else parse_months(args.month)
+        if not months:
+            log("月份格式不对：%s（例子：2026-10 或 2026-08~2026-10）" % (args.month or ""))
+            return
+    else:
+        months = parse_months(args.month)
+        if not months:
+            log("月份格式不对：%s（例子：2026-10 或 2026-08~2026-10）" % args.month)
+            return
+
+    # 日期口径：命令行 > config.ini > 上次选择 > 默认提交时间；问答时问一次并记住
+    if args.date_by:
+        date_by = normalize_date_by(args.date_by)
+        if not date_by:
+            log("--date-by 只能是 submit（审批提交时间）或 approve（审批通过时间）")
+            return
+    else:
+        default_date_by = normalize_date_by(cfg.get("dateBy")) or \
+            normalize_date_by(cache.get("date_by")) or "submit"
+        if interactive:
+            date_by = ask_date_by(default_date_by)
+            if cache.get("date_by") != date_by:
+                cache["date_by"] = date_by
+                save_cache(cache)
+        else:
+            date_by = default_date_by
+
+    if interactive:
         if args.process_name:
             targets = [{"name": args.process_name,
                         "code": exact_process_code(token, cache, args.process_name)}]
@@ -736,10 +1021,6 @@ def main():
                 log("没有选择流程，结束。")
                 return
     else:
-        months = parse_months(args.month)
-        if not months:
-            log("月份格式不对：%s（例子：2026-10 或 2026-08~2026-10）" % args.month)
-            return
         targets = []
         for name in [x.strip() for x in args.process_name.split(",") if x.strip()]:
             code = exact_process_code(token, cache, name)
@@ -751,9 +1032,15 @@ def main():
             log("没有可下载的流程，结束。")
             return
 
+    lookback = parse_lookback(args, cfg)
+    date_label = "审批通过时间" if date_by == "approve" else "审批提交时间"
+
     log("")
     log("准备下载：")
     log("  月份：%s" % "、".join(months))
+    log("  口径：按%s筛选（归档到该时间所在的月份）" % date_label)
+    if date_by == "approve":
+        log("  说明：接口只能按提交时间拉单，会从所选最早月份往前多查 %d 个月，再按通过时间过滤。" % lookback)
     log("  流程：%s" % "、".join(t["name"] for t in targets))
     log("  范围：%s" % ("只下载审批通过的" if (args.status or "COMPLETED").upper() != "ALL"
                         else "全部状态的单子"))
@@ -777,38 +1064,86 @@ def main():
     out_root = Path(out_dir)
     rows = []
     ok_count = fail_count = exist_count = comment_count = skip_count = 0
+    other_month_count = no_time_count = 0
+    wanted = (args.status or "COMPLETED").upper()
 
     for target in targets:
         process_name = target["name"]
         name_field = name_fields.get(process_name) or ""
 
-        for month in months:
-            start_ms, end_ms = month_bounds(month)
-            log("")
-            log("【%s】%s" % (process_name, month))
-            month_dir = out_root / safe_name(process_name) / month
-            log("  保存到：%s" % month_dir)
+        query_start = month_bounds(shift_month(months[0], -lookback) if date_by == "approve" else months[0])[0]
+        query_end = month_bounds(months[-1])[1]
+        log("")
+        log("【%s】按%s：%s ~ %s" % (process_name, date_label, months[0], months[-1]))
+        if date_by == "approve":
+            log("  拉取区间（按提交时间）：%s ~ %s" % (
+                show_time(query_start), show_time(query_end)))
+        try:
+            instance_ids = list(iter_instance_ids(token, target["code"], query_start, query_end, 0))
+        except Exception as exc:
+            log("  读取列表失败：%s" % exc)
+            fail_count += 1
+            continue
+        log("  按提交时间共查到 %d 张审批单，正在读取详情并筛选 ..." % len(instance_ids))
+
+        buckets = {m: [] for m in months}
+        proc_other = proc_no_time = 0
+        for index, instance_id in enumerate(instance_ids, 1):
             try:
-                instance_ids = list(iter_instance_ids(token, target["code"], start_ms, end_ms, args.limit))
+                detail = get_instance_detail(token, instance_id)
             except Exception as exc:
-                log("  读取列表失败：%s" % exc)
+                log("  [%d/%d] 读取失败：%s" % (index, len(instance_ids), exc))
                 fail_count += 1
                 continue
-            log("  共 %d 张审批单。" % len(instance_ids))
 
-            for index, instance_id in enumerate(instance_ids, 1):
-                try:
-                    detail = get_instance_detail(token, instance_id)
-                except Exception as exc:
-                    log("  [%d/%d] 读取失败：%s" % (index, len(instance_ids), exc))
-                    fail_count += 1
+            if date_by == "approve":
+                when_ms = detail_approve_ms(detail)
+                if not when_ms:
+                    proc_no_time += 1
                     continue
+                month = ms_to_month(when_ms)
+                if month not in buckets:
+                    proc_other += 1
+                    continue
+            else:
+                when_ms = detail_submit_ms(detail)
+                if not when_ms:
+                    proc_no_time += 1
+                    continue
+                month = ms_to_month(when_ms)
+                if month not in buckets:
+                    proc_other += 1
+                    continue
+
+            buckets[month].append((when_ms, instance_id, detail))
+
+        other_month_count += proc_other
+        no_time_count += proc_no_time
+        total_in = sum(len(v) for v in buckets.values())
+        if date_by == "approve":
+            log("  按通过时间筛选：落在所选月份 %d 张，其他月份通过 %d 张，无通过时间 %d 张。" % (
+                total_in, proc_other, proc_no_time))
+        elif proc_other or proc_no_time:
+            log("  筛选结果：落在所选月份 %d 张，其他月份 %d 张，时间缺失 %d 张。" % (
+                total_in, proc_other, proc_no_time))
+
+        processed = 0
+        for month in months:
+            entries = sorted(buckets[month], key=lambda row: row[0])
+            month_dir = out_root / safe_name(process_name) / month
+            log("")
+            log("【%s】%s（%d 张）" % (process_name, month, len(entries)))
+            log("  保存到：%s" % month_dir)
+
+            for index, (when_ms, instance_id, detail) in enumerate(entries, 1):
+                if args.limit and processed >= args.limit:
+                    break
+                processed += 1
 
                 title = detail.get("title") or "未命名审批"
                 status = detail.get("status") or ""
                 result = detail.get("result") or ""
                 number = detail.get("businessId") or instance_id
-                wanted = (args.status or "COMPLETED").upper()
                 if wanted != "ALL" and status.upper() != wanted:
                     skip_count += 1
                     continue
@@ -824,7 +1159,7 @@ def main():
                 form_files = extract_form_attachments(detail)
                 comment_files = extract_comment_attachments(detail)
                 log("  [%d/%d] %s  表单附件 %d 个，评论附件 %d 个" % (
-                    index, len(instance_ids), folder_name, len(form_files), len(comment_files)))
+                    index, len(entries), folder_name, len(form_files), len(comment_files)))
 
                 folder = month_dir / folder_name
                 if not args.dry_run:
@@ -842,25 +1177,52 @@ def main():
                                      status, file_name, "待下载", att["source"], str(dest)])
                         continue
 
-                    if dest.exists() and dest.stat().st_size > 0:
-                        exist_count += 1
-                        log("      · %s（已存在，跳过）" % file_name)
-                        rows.append([process_name, month, folder_name, number, title, dept, instance_id,
-                                     status, file_name, "已存在", att["source"], str(dest)])
-                        continue
+                    if dest.exists():
+                        existing_ok, reason, fix_ext = verify_file(dest)
+                        if existing_ok:
+                            saved = dest
+                            if fix_ext:
+                                target = dest.with_suffix(fix_ext)
+                                if not target.exists():
+                                    try:
+                                        dest.rename(target)
+                                        saved = target
+                                        log("      · %s 已存在，但扩展名与实际格式不符，已改名为 %s" % (
+                                            file_name, target.name))
+                                    except OSError as exc:
+                                        log("      ! %s 扩展名需改为 %s，但改名失败：%s" % (file_name, fix_ext, exc))
+                                else:
+                                    log("      · %s 已存在，实际是 %s（同名目标已存在，未改名）" % (
+                                        file_name, fix_ext))
+                            exist_count += 1
+                            log("      · %s（已存在且校验通过，跳过）" % saved.name)
+                            rows.append([process_name, month, folder_name, number, title, dept, instance_id,
+                                         status, saved.name, "已存在", att["source"], str(saved)])
+                            continue
+                        log("      ! %s 已存在但校验不通过（%s），重新下载" % (file_name, reason))
+                        try:
+                            dest.unlink()
+                        except OSError as exc:
+                            log("      × 删不掉旧文件：%s" % exc)
+                            fail_count += 1
+                            rows.append([process_name, month, folder_name, number, title, dept, instance_id,
+                                         status, file_name, "失败", "旧文件损坏且无法删除：%s" % exc, str(dest)])
+                            continue
 
                     try:
                         uri = att["url"] if att.get("url") else get_download_uri(token, instance_id, att["fileId"])
-                        ok, size, err = download_file(uri, dest)
+                        ok, size, err, saved_dest, note = download_file(uri, dest)
                     except Exception as exc:
-                        ok, size, err = False, 0, str(exc)
+                        ok, size, err, saved_dest, note = False, 0, str(exc), None, ""
 
                     if ok:
                         ok_count += 1
                         tag = "  ← 评论附件" if att["source"].startswith("评论") else ""
-                        log("      √ %s（%.1f KB）%s" % (file_name, size / 1024, tag))
+                        extra = "；%s" % note if note else ""
+                        log("      √ %s（%.1f KB，校验通过%s）%s" % (
+                            saved_dest.name, size / 1024, extra, tag))
                         rows.append([process_name, month, folder_name, number, title, dept, instance_id,
-                                     status, file_name, "成功", att["source"], str(dest)])
+                                     status, saved_dest.name, "成功", att["source"], str(saved_dest)])
                     else:
                         fail_count += 1
                         log("      × %s 失败：%s" % (file_name, err))
@@ -879,6 +1241,12 @@ def main():
     log("完成：新下载 %d 个，已存在跳过 %d 个，失败 %d 个（其中评论附件 %d 个），"
         "另有 %d 张单子因状态不符跳过。" % (
             ok_count, exist_count, fail_count, comment_count, skip_count))
+    if date_by == "approve":
+        log("按通过时间筛选：其他月份通过 %d 张，无通过时间 %d 张，未纳入本次。" % (
+            other_month_count, no_time_count))
+    elif other_month_count or no_time_count:
+        log("时间筛选：其他月份 %d 张，时间缺失 %d 张，未纳入本次。" % (
+            other_month_count, no_time_count))
     log("附件保存在：%s" % out_root)
     log("清单：%s" % report)
     if CALLS:
